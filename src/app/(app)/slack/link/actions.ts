@@ -1,18 +1,15 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import { verifyLinkToken } from "@/lib/slack/link-token";
+import { requireUser } from "@/lib/auth/session";
 import { createClient } from "@/lib/supabase/server";
 
+// The database verifies the token (signature, expiry, matching email) and is
+// the only way to create a link; the page's own check is just for the message.
 export async function linkSlackAccount(formData: FormData) {
-  const secret = process.env.SLACK_LINK_SECRET;
-  const claims = secret ? verifyLinkToken(String(formData.get("t") ?? ""), secret) : null;
-  if (!claims) redirect("/slack/link");
+  await requireUser();
   const supabase = await createClient();
-  // RLS: user_id defaults to and must equal auth.uid().
-  const { error } = await supabase
-    .from("slack_identities")
-    .insert({ team_id: claims.teamId, slack_user_id: claims.slackUserId });
-  if (error && error.code !== "23505") throw new Error("Linking failed");
-  redirect("/slack/link?done=1");
+  const { data, error } = await supabase.rpc("link_slack_account", { p_token: String(formData.get("t") ?? "") });
+  if (error) throw new Error("Linking failed");
+  redirect(data === "linked" ? "/slack/link?done=1" : `/slack/link?error=${data}`);
 }

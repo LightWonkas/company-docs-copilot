@@ -5,8 +5,42 @@ import type { FinalAnswer } from "@/lib/answer/answer";
 // removed: a poisoned document must not be able to trigger an exfiltration
 // fetch through a link preview.
 
+// What a Slack client may turn into a link: any scheme, scheme-relative
+// "//host.tld", bare "www." and bare "host.tld/path". "<" ends a URL, because
+// "https://<app>/<https://evil.example>" holds a second one. A bare host
+// without a path stays ("write to destek.example.com"): it carries no data.
+const REST = String.raw`[^\s()<>\[\]|"]*`;
+const URL_LIKE = new RegExp(
+  [
+    String.raw`[a-z][a-z0-9+.-]*:\/\/${REST}`,
+    String.raw`\/\/(?=[\w-]+\.[a-z])${REST}`,
+    String.raw`\bwww\.${REST}`,
+    String.raw`(?<![\w@.-])(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?[/?#]${REST}`,
+  ].join("|"),
+  "gi",
+);
+
+function isAppUrl(url: string, appOrigin: string): boolean {
+  // Compare the parsed origin, not a prefix: "https://app.example.evil.io" and
+  // "https://app.example@evil.io" both start with the app's URL. Backslashes
+  // are read as "/" by some parsers and not by others.
+  if (url.includes("\\") || !URL.canParse(url)) return false;
+  const parsed = new URL(url);
+  return parsed.origin === appOrigin && !parsed.username && !parsed.password;
+}
+
 export function stripForeignUrls(text: string, appUrl: string): string {
-  return text.replace(/https?:\/\/[^\s)>\]]+/g, (url) => (url.startsWith(appUrl) ? url : "[link removed]"));
+  const { origin } = new URL(appUrl);
+  return text.replace(URL_LIKE, (url) => (isAppUrl(url, origin) ? url : "[link removed]"));
+}
+
+/**
+ * Splits streamed text at its last whitespace. The rest may be the first half
+ * of a URL, which the filter above can only judge once it is complete.
+ */
+export function splitAtLastWhitespace(text: string): [ready: string, rest: string] {
+  const at = text.search(/\S*$/);
+  return [text.slice(0, at), text.slice(at)];
 }
 
 /** Escapes Slack mrkdwn control characters so model text can't form links or mentions. */
@@ -19,12 +53,14 @@ export function formatAnswerMrkdwn(answer: FinalAnswer, appUrl: string): string 
   const order = new Map<string, number>();
   let body = "";
   for (const block of answer.blocks) {
-    body += escapeMrkdwn(stripForeignUrls(block.text, appUrl));
+    body += block.text;
     for (const c of block.citations) {
       if (!order.has(c.chunkId)) order.set(c.chunkId, order.size + 1);
       body += `[${order.get(c.chunkId)}]`;
     }
   }
+  // On the joined text: a URL may span two answer blocks.
+  body = escapeMrkdwn(stripForeignUrls(body, appUrl));
   if (order.size === 0) return body;
   const sources = answer.sources
     .filter((s) => order.has(s.chunkId))

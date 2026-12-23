@@ -40,6 +40,18 @@ describe("Slack identity bridge", () => {
     expect(await sessionForSlackUser("T_TEST", "U_UNKNOWN")).toBeNull();
   });
 
+  it("the session belongs to the linked account, whatever its profile says", async () => {
+    const { data: ayse } = await db.from("profiles").select("id, email").eq("email", "ayse@atlas-lojistik.test").single();
+    await db.from("profiles").update({ email: "selin@atlas-lojistik.test" }).eq("id", ayse!.id);
+    try {
+      const bridge = (await sessionForSlackUser("T_TEST", "U_AYSE"))!;
+      await bridge.release();
+      expect(bridge.session.userId).toBe(ayse!.id);
+    } finally {
+      await db.from("profiles").update({ email: ayse!.email }).eq("id", ayse!.id);
+    }
+  });
+
   it("two Slack users get different answers to the same question", async () => {
     const ayse = (await sessionForSlackUser("T_TEST", "U_AYSE"))!;
     const selin = (await sessionForSlackUser("T_TEST", "U_SELIN"))!;

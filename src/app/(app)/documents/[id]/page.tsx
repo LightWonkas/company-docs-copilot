@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
+import { ScrollToChunk } from "@/components/scroll-to-chunk";
 import { requireUser } from "@/lib/auth/session";
 import { createClient } from "@/lib/supabase/server";
 
@@ -53,10 +54,7 @@ async function DocumentView({ params, searchParams }: PageProps<"/documents/[id]
           {c.text}
         </section>
       ))}
-      {typeof chunk === "string" && (
-        // Scroll to the cited chunk; tiny inline script, no user data.
-        <script dangerouslySetInnerHTML={{ __html: `document.getElementById(${JSON.stringify(chunk)})?.scrollIntoView({block:"center"})` }} />
-      )}
+      {typeof chunk === "string" && <ScrollToChunk chunkId={chunk} />}
     </>
   );
 }

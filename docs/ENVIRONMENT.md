@@ -197,6 +197,9 @@ Sources: https://code.claude.com/docs/en/hooks, https://code.claude.com/docs/en/
 ### Slack (`@slack/bolt` 5.1.0, `@vercel/slack-bolt` 1.7.5, `@slack/web-api` 8.4.0)
 - `client.agents.sessions.setStatus({channel_id, thread_ts, status})` replaces `assistant.threads.setStatus`.
 - `chat.startStream` / `chat.appendStream({markdown_text})` / `chat.stopStream`.
+- `users.info({user})` returns `user.profile.email` only with the `users:read.email` scope, and `user.is_email_confirmed` (types of `@slack/web-api` 8.4.0, checked 2026-12-23).
+- `chat.stopStream({channel, ts})` without text closes a stream; an unclosed one keeps showing as being written.
+- `chat.postMessage` accepts `unfurl_links` / `unfurl_media`; `chat.postEphemeral` and the `chat.*Stream` methods do not (8.4.0 types), so for answers the URL filter is the only guard.
 - `createHandler(app, receiver)` with `new VercelReceiver({signingSecret})`. `App` takes `deferInitialization: true`.
 
 ### MCP (`@modelcontextprotocol/server` 2.4.0, `mcp-handler` 2.4.0)
@@ -230,6 +233,9 @@ Sources: https://code.claude.com/docs/en/hooks, https://code.claude.com/docs/en/
 - **Hidden tabs:** React 19.3 reveals streamed Suspense content on an animation frame. In a hidden browser tab it stays hidden. This is an environment artifact, not an app bug.
 - **CLI v3 `db reset` after `stop`:** `supabase start` after a `stop` restores from a backup and does **not** apply new migrations. Run `supabase db reset` after adding migrations.
 
+- **CSP (checked 2026-12-23, `content-security-policy.md`):** nonces need per-request rendering, so with Cache Components the policy is static in `next.config.ts` and keeps `'unsafe-inline'` for scripts. For two `headers()` entries with the same key, the last match wins. Development needs `'unsafe-eval'` and `ws:`.
+- **`after(promise)`** in a route handler keeps the function alive until the promise settles, also when the client has disconnected.
+
 ### Live runs with a key (2026-11-20)
 - **Supabase JWT lifetime (1 h) vs long evals:** the full eval (205 golden items, then 660 permission probes) runs longer than an hour. Cached persona sessions failed with `JWT expired`, so `evals/lib/personas.ts` re-signs each persona every 30 min.
 - **Haiku 5.5 as listwise reranker:** it returns coarse scores (mostly 1.0 / 0.9 / 0.5 / 0). That makes the abstention threshold easy to place (0.55), but rank ties are common. The fused (RRF) order breaks them.
@@ -248,3 +254,8 @@ Sources: https://code.claude.com/docs/en/hooks, https://code.claude.com/docs/en/
 - The server's context length comes from `OLLAMA_CONTEXT_LENGTH` (the server-config log line showed `4096` by default). The listwise rerank prompt (25 passages up to 1,500 chars) and the answer prompt (8 chunks) need more: start Ollama with `OLLAMA_CONTEXT_LENGTH=16384`.
 - qwen2.5:32b does not fit in 16 GB VRAM and is partly offloaded to CPU: the first answer took 157 s including the model load, later answers about 8 s.
 - No new npm dependency: the client is plain `fetch` (`src/lib/llm/local.ts`).
+
+## Dependency overrides (2026-12-23)
+
+- `cross-spawn: ^7.1.1` in `pnpm-workspace.yaml` (GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f), pulled in by `@vercel/slack-bolt` through `execa@5`. `pnpm audit --prod` reports nothing after this.
+- `shadcn` is a dev dependency: only its CSS file is used, at build time. Its `minimatch` advisories (DoS, dev-only) remain until `ts-morph` updates.

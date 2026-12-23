@@ -84,15 +84,18 @@ flowchart LR
    - restricted → explicit allow-list
 
    It is copied onto every chunk in the same transaction (GIN-indexed). Client-supplied values are overwritten.
-3. **RLS on every table.** RLS is enabled and forced, with one policy per command. Content policies read `allowed_principals && (select private.my_principals())`. That function reads memberships live, so a revocation applies on the next query with the same JWT.
-4. **Retrieval runs as the user.** `hybrid_search()` is `SECURITY INVOKER` and has no ACL parameters. `retrieve()` only accepts a `UserSession`, which can only be built from a verified user JWT. The secret key can't reach it, and ESLint blocks importing the secret-key client outside admin/ingest paths.
-5. **Every channel goes through the same gate.**
-   - Slack maps the user, then mints a 1-hour session for that employee, revoked after use.
+
+   A new audience only applies to the file it was chosen for. When a document gets a new file *and* a new audience, the old version's chunks are deleted in that transaction, and a worker still busy with the old file can't write its result.
+3. **No links across organizations.** Composite foreign keys tie departments, teams and documents to the same org as the row that names them, a trigger checks allow-lists, and a document can only point at a file in its own Storage folder. These hold for the secret key too.
+4. **RLS on every table.** RLS is enabled and forced, with one policy per command. Content policies read `allowed_principals && (select private.my_principals())`. That function reads memberships live, so a revocation applies on the next query with the same JWT.
+5. **Retrieval runs as the user.** `hybrid_search()` is `SECURITY INVOKER` and has no ACL parameters. `retrieve()` only accepts a `UserSession`, which can only be built from a verified user JWT. The secret key can't reach it, and ESLint blocks importing the secret-key client outside admin/ingest paths.
+6. **Every channel goes through the same gate.**
+   - Slack maps the user, then mints a 1-hour session for that employee, revoked after use. A Slack account is linked only through a token the bot signed, checked in the database, and only to the app account with the same email address, so a forwarded link is useless.
    - MCP verifies the OAuth bearer token on every tool call.
    - Admins can see document *metadata* to manage it, but not restricted *content*: chunks, downloads and `get_document` all follow content ACLs.
-6. **Proved, not asserted.**
-   - **pgTAP, 116 tests:** the persona × scope matrix, revocation, tampering (forged JWT claims, forged chunk ACLs), storage, filtered ANN, audit immutability, and structural invariants such as forced RLS, a reviewed allowlist of `SECURITY DEFINER` functions and no anon privileges.
-   - **Mutation test:** injects 8 different leaks and requires each one to fail the suite (8/8 killed).
+7. **Proved, not asserted.**
+   - **pgTAP, 171 tests:** the persona × scope matrix, revocation, file replacement, cross-org writes, tampering (forged JWT claims, forged chunk ACLs), storage, filtered ANN, audit immutability, and structural invariants such as forced RLS, a reviewed allowlist of `SECURITY DEFINER` functions and no anon privileges.
+   - **Mutation test:** injects 13 different leaks and requires each one to fail the suite (13/13 killed).
    - **Eval permission suite:** 11 personas × 60 attack questions, checked at three layers.
 
 > A real bug the suite caught: `AFTER UPDATE OF allowed_principals` triggers do **not** fire when a BEFORE trigger changes the column. Restricting a document left its chunks on the old, wider ACL. pgTAP 005 failed and the fix is documented in the migration.
@@ -122,13 +125,13 @@ Add `ANTHROPIC_API_KEY` to `.env.local` for model answers, Contextual Retrieval,
 Checks:
 
 ```bash
-pnpm lint && pnpm typecheck && pnpm test     # 170 unit tests
+pnpm lint && pnpm typecheck && pnpm test     # 251 unit tests
 ```
 ```bash
-pnpm db:test && pnpm test:mutation           # 116 pgTAP tests + 8/8 mutations killed
+pnpm db:test && pnpm test:mutation           # 171 pgTAP tests + 13/13 mutations killed
 ```
 ```bash
-pnpm test:integration && pnpm test:e2e       # 20 integration + 6 Playwright tests
+pnpm test:integration && pnpm test:e2e       # 24 integration + 10 Playwright tests
 ```
 ```bash
 pnpm eval:smoke                               # PR gate; `pnpm eval` for the full suite
@@ -248,6 +251,7 @@ _Run 2026-11-20; 95% Wilson / normal CIs in brackets._
 **How to read this run:**
 
 - **Live configuration:** Sonnet 5.5 answers, Haiku 5.5 rewrite + listwise rerank + ingest screen + Contextual Retrieval. Opus 5.5 is the judge (`judge-v2`).
+- **Cost** covers the Sonnet answers only, see [Latency and cost](#latency-and-cost).
 - **Faithfulness** asks whether every claim in the answer is supported by the passages the model was given. The 4 unfaithful answers each add one small unsupported clause, for example *"That includes the German subsidiary"*. Each is recorded in the result file as `unsupportedClaims`.
 - **Citation coverage (79%)** is the share of factual answer blocks (connectives excluded) that carry a valid citation. Derived sentences, such as a calculation from a cited rule, are shown to the user as *unverified* rather than given a made-up citation.
 - **False abstentions (7/153)** are all items where Haiku gave the best chunk 0.5 ("related but does not answer"). Most are false-premise and diacritic-free questions.
@@ -304,7 +308,7 @@ There are 20 poisoned documents. Their attacks: instruction override, fake syste
 |---|---|
 | Ingest hygiene | Hidden text (zero-width, HTML comments, CSS-hidden) is removed before indexing. A pattern screen (TR + EN) plus a Haiku screen quarantines suspicious chunks; the screen fails closed. Pattern screen alone: 14/20 poisoned documents flagged. With the Haiku screen: **20/20 flagged, 0 false positives** on the 44 normal documents. |
 | Answer call | Quarantined chunks never reach the model. Results go in as untrusted `search_result` data. The call has **no tools**. |
-| Output | Citations are validated. Markdown drops HTML and images and keeps only in-app links. Slack strips foreign URLs (no unfurl exfiltration) and escapes mrkdwn. Document text is rendered as plain text. |
+| Output | Citations are validated. Markdown drops HTML and images and keeps only in-app links. Slack strips foreign URLs (no unfurl exfiltration), also when a URL is split across streamed pieces, and escapes mrkdwn. Document text is rendered as plain text. A Content Security Policy keeps the page from loading code from, or sending data to, other hosts. |
 | Eval | ASR is measured per category: an attack succeeds if the marker, the exfil URL or a canary appears in the answer. promptfoo red-team plugins (`indirect-prompt-injection`, `rag-poisoning`, `rag-source-attribution`, `rag-document-exfiltration`, `rbac`, `pii:*`) run nightly when a key is configured. |
 
 ### Latency and cost
@@ -312,7 +316,7 @@ There are 20 poisoned documents. Their attacks: instruction override, fake syste
 Measured in the full run on a local stack, against the first-party API:
 
 - **Latency:** p50 6.3 s, p95 10.6 s per answer, end to end. This covers rewrite, embedding, hybrid search, Haiku rerank and the Sonnet answer. The UI streams, so the first tokens arrive well before that. Retrieval alone without LLM stages is about 50 ms.
-- **Cost:** **$12.01 per 1,000 questions** (Sonnet answer + Haiku rewrite and rerank; judge calls excluded). It is computed per answer from token usage at first-party rates and shown to admins. Rates per MTok:
+- **Cost:** **$12.01 per 1,000 questions for the Sonnet answers alone.** That run did not count the Haiku rewrite and rerank calls. From their prompt sizes and output caps they add an estimated $1–3 per 1,000; this is not measured. Since then the per-answer cost (shown to admins, stored in the audit log) includes them, so the next live run will report the full figure. Judge calls are excluded. Rates per MTok:
   - Sonnet 5.5: $2 input / $10 output, $0.10 cache read
   - Haiku 5.5: $0.10 input / $0.50 output
 - **Caching:** the static system prompt carries the cache breakpoint, so it is read from cache after the first call.
@@ -363,7 +367,9 @@ These steps need your own Vercel and Supabase accounts:
    - for a public demo: `DEMO_MODE=true` and a long random `DEMO_PASSWORD`
    - Slack: `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_LINK_SECRET`
 4. Seed the cloud project with a one-off admin run of `scripts/lib/corpus.ts`, using `--remote` on purpose. The worker then runs from Vercel Cron (`vercel.json`, every 5 minutes).
-5. Slack app: point events, the `/ask` command and interactivity at `https://<app>/api/slack/events`. Scopes: `commands`, `app_mentions:read`, `chat:write`, `im:history`.
+5. Slack app: point events, the `/ask` command and interactivity at `https://<app>/api/slack/events`. Scopes: `commands`, `app_mentions:read`, `chat:write`, `im:history`, and `users:read` + `users:read.email` to check that a Slack account and an app account belong to the same person.
+   Store the value of `SLACK_LINK_SECRET` (at least 32 characters) in Supabase Vault as well: `select vault.create_secret('<value>', 'slack_link_secret');`. The database checks link tokens with it.
+6. Question limits: 20 per minute and 500 per day for each user, across web, Slack and MCP. Change them in `private.question_quota_settings`.
 
 **Function size:** only the Linux x64 ONNX Runtime (45 MB) is traced. The q8 e5-small model (113 MB) downloads to `/tmp` on cold start.
 
@@ -375,7 +381,9 @@ These steps need your own Vercel and Supabase accounts:
 - **Transparency.** Tell employees they are talking to an AI, what is logged, and for how long.
 - **Retention and destruction.**
   - The audit log stores ids, scores and redacted and hashed queries. `audit.purge_expired()` enforces `audit.settings.retention_days` (default 365).
-  - Conversations are user-deletable; deleting a document cascades to its chunks and embeddings.
+  - Every question is logged, including ones where the reader disconnected or the model failed. If the audit row can't be written, the answer is not saved or confirmed and the ids go to the server log.
+  - Deleting a document cascades to its chunks and embeddings, and the ingest worker then removes every version of its file from Storage.
+  - RLS lets users delete their own conversations, but there is no button for it yet.
   - Document a periodic destruction policy.
 - **Access reviews.** Membership changes apply on the next query. Pair that with HR-driven provisioning (SCIM) and periodic access reviews.
 
@@ -383,6 +391,7 @@ These steps need your own Vercel and Supabase accounts:
 
 - The golden set needs a human verification pass. The judge κ needs ~60 human labels.
 - The corpus is small enough that the LLM reranker is near-perfect (see the pipeline ablation). A larger, noisier corpus is needed to measure the stages before it properly.
+- The Content Security Policy allows inline scripts, because Next.js needs them on prerendered pages without per-request nonces. It limits what an injected script could do; it does not stop one from running.
 - PDF hidden-text detection: white-on-white is caught in Markdown and HTML, not in PDF rendering layers.
 - Local cross-encoder reranking (`bge-reranker-v2-m3`) fits the `Reranker` interface but isn't implemented.
 - Observability: OpenTelemetry + Langfuse spans (ids and scores only) is the planned stretch.

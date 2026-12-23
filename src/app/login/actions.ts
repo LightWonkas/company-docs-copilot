@@ -1,10 +1,10 @@
 "use server";
 
-import { headers } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { demoEmail } from "@/lib/auth/demo";
-import { LOGIN_PATH } from "@/lib/auth/paths";
+import { LOGIN_PATH, NEXT_COOKIE, safeNextPath } from "@/lib/auth/paths";
 import { getServerEnv } from "@/lib/env";
 import { createClient } from "@/lib/supabase/server";
 
@@ -15,6 +15,17 @@ const emailSchema = z.email();
 export async function sendMagicLink(_prev: LoginState, formData: FormData): Promise<LoginState> {
   const email = emailSchema.safeParse(formData.get("email"));
   if (!email.success) return { error: "Enter a valid work email." };
+
+  const next = safeNextPath(formData.get("next"));
+  if (next !== "/") {
+    (await cookies()).set(NEXT_COOKIE, next, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      maxAge: 60 * 60, // as long as the link itself
+      path: "/auth",
+    });
+  }
 
   const supabase = await createClient();
   const origin = (await headers()).get("origin") ?? getServerEnv().APP_URL;
@@ -37,7 +48,7 @@ export async function demoSignIn(formData: FormData) {
   // The demo password stays on the server; the browser only sends a persona key.
   const { error } = await supabase.auth.signInWithPassword({ email, password: env.DEMO_PASSWORD });
   if (error) redirect(`${LOGIN_PATH}?error=demo_failed`);
-  redirect("/");
+  redirect(safeNextPath(formData.get("next")));
 }
 
 export async function signOut() {

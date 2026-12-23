@@ -1,6 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
-import { LOGIN_PATH, isPublicPath } from "@/lib/auth/paths";
+import { LOGIN_PATH, isPublicPath, loginPathFor, safeNextPath } from "@/lib/auth/paths";
 import { getPublicEnv } from "@/lib/env";
 import type { Database } from "@/lib/supabase/database.types";
 
@@ -37,23 +37,27 @@ export async function updateSession(request: NextRequest) {
   // (locally with asymmetric keys), unlike getSession() which trusts the cookie.
   const { data } = await supabase.auth.getClaims();
   const signedIn = Boolean(data?.claims?.sub);
-  const { pathname } = request.nextUrl;
+  const { pathname, search, searchParams } = request.nextUrl;
 
-  if (!signedIn && !isPublicPath(pathname)) return redirectKeepingCookies(request, response, LOGIN_PATH);
-  if (signedIn && pathname === LOGIN_PATH) return redirectKeepingCookies(request, response, "/");
+  if (!signedIn && !isPublicPath(pathname)) {
+    // fetch() would follow a redirect and hand the login page to the caller.
+    if (pathname.startsWith("/api/")) {
+      return keepCookies(response, NextResponse.json({ error: "unauthorized" }, { status: 401 }));
+    }
+    return keepCookies(response, NextResponse.redirect(new URL(loginPathFor(pathname + search), request.url)));
+  }
+  if (signedIn && pathname === LOGIN_PATH) {
+    return keepCookies(response, NextResponse.redirect(new URL(safeNextPath(searchParams.get("next")), request.url)));
+  }
   return response;
 }
 
-function redirectKeepingCookies(request: NextRequest, from: NextResponse, pathname: string) {
-  const url = request.nextUrl.clone();
-  url.pathname = pathname;
-  url.search = "";
-  const redirect = NextResponse.redirect(url);
+function keepCookies(from: NextResponse, to: NextResponse) {
   // Carry over cookie writes (e.g. a cleared, expired session) and cache headers.
-  for (const cookie of from.cookies.getAll()) redirect.cookies.set(cookie);
+  for (const cookie of from.cookies.getAll()) to.cookies.set(cookie);
   for (const header of ["cache-control", "expires", "pragma"]) {
     const value = from.headers.get(header);
-    if (value) redirect.headers.set(header, value);
+    if (value) to.headers.set(header, value);
   }
-  return redirect;
+  return to;
 }

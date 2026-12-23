@@ -3,6 +3,7 @@ import { connection } from "next/server";
 import { Suspense } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { demoPersonas } from "@/lib/auth/demo";
+import { safeNextPath } from "@/lib/auth/paths";
 import { demoSignIn } from "./actions";
 import { MagicLinkForm } from "./magic-link-form";
 
@@ -31,11 +32,13 @@ export default function LoginPage({ searchParams }: PageProps<"/login">) {
             <Suspense>
               <LoginError searchParams={searchParams} />
             </Suspense>
-            <MagicLinkForm />
+            <Suspense fallback={<MagicLinkForm />}>
+              <MagicLink searchParams={searchParams} />
+            </Suspense>
           </CardContent>
         </Card>
         <Suspense>
-          <DemoLogins />
+          <DemoLogins searchParams={searchParams} />
         </Suspense>
       </div>
     </main>
@@ -48,11 +51,16 @@ async function LoginError({ searchParams }: Pick<PageProps<"/login">, "searchPar
   return message ? <p className="text-sm text-destructive">{message}</p> : null;
 }
 
-async function DemoLogins() {
+async function MagicLink({ searchParams }: Pick<PageProps<"/login">, "searchParams">) {
+  return <MagicLinkForm next={safeNextPath((await searchParams).next)} />;
+}
+
+async function DemoLogins({ searchParams }: Pick<PageProps<"/login">, "searchParams">) {
   // DEMO_MODE is runtime config, so read it per request, not at build time.
   await connection();
   const personas = demoPersonas();
   if (personas.length === 0) return null;
+  const next = safeNextPath((await searchParams).next);
   return (
     <Card>
       <CardHeader>
@@ -63,6 +71,7 @@ async function DemoLogins() {
       </CardHeader>
       <CardContent>
         <form action={demoSignIn} className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <input type="hidden" name="next" value={next} />
           {personas.map((p) => (
             <button
               key={p.key}

@@ -1,6 +1,7 @@
 import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { Button } from "@/components/ui/button";
+import { loginPathFor } from "@/lib/auth/paths";
 import { createClient } from "@/lib/supabase/server";
 import { decideAuthorization } from "./actions";
 
@@ -23,7 +24,7 @@ async function Consent({ searchParams }: Pick<PageProps<"/oauth/consent">, "sear
 
   const supabase = await createClient();
   const { data: claims } = await supabase.auth.getClaims();
-  if (!claims?.claims?.sub) redirect(`/login?next=${encodeURIComponent(`/oauth/consent?authorization_id=${id}`)}`);
+  if (!claims?.claims?.sub) redirect(loginPathFor(`/oauth/consent?authorization_id=${encodeURIComponent(id)}`));
 
   const { data, error } = await supabase.auth.oauth.getAuthorizationDetails(id);
   if (error || !data) return <p className="text-sm text-destructive">This authorization request is invalid or expired.</p>;

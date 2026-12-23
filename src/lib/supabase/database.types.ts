@@ -123,22 +123,22 @@ isOneToOne: false
                   ]
                 },"documents": {
                   Row: {
-                    "allowed_principals": (string)[],"checksum": string | null,"chunk_count": number,"created_at": string,"department_id": string | null,"error": string | null,"id": string,"ingested_at": string | null,"injection_flags": (string)[],"language": string,"mime_type": string | null,"org_id": string,"owner_id": string | null,"scope": Database["public"]['Enums']["doc_scope"],"slug": string,"status": Database["public"]['Enums']["doc_status"],"storage_path": string | null,"superseded_by": string | null,"team_id": string | null,"title": string,"updated_at": string,"version": number
+                    "allowed_principals": (string)[],"checksum": string | null,"chunk_count": number,"created_at": string,"department_id": string | null,"error": string | null,"id": string,"ingested_at": string | null,"ingested_storage_path": string | null,"injection_flags": (string)[],"language": string,"mime_type": string | null,"org_id": string,"owner_id": string | null,"scope": Database["public"]['Enums']["doc_scope"],"slug": string,"status": Database["public"]['Enums']["doc_status"],"storage_path": string | null,"superseded_by": string | null,"team_id": string | null,"title": string,"updated_at": string,"version": number
                   }
                   ComputedFields: never
                   Insert: {
-                    "allowed_principals"?: (string)[],"checksum"?: string | null,"chunk_count"?: number,"created_at"?: string,"department_id"?: string | null,"error"?: string | null,"id"?: string,"ingested_at"?: string | null,"injection_flags"?: (string)[],"language": string,"mime_type"?: string | null,"org_id": string,"owner_id"?: string | null,"scope": Database["public"]['Enums']["doc_scope"],"slug": string,"status"?: Database["public"]['Enums']["doc_status"],"storage_path"?: string | null,"superseded_by"?: string | null,"team_id"?: string | null,"title": string,"updated_at"?: string,"version"?: number
+                    "allowed_principals"?: (string)[],"checksum"?: string | null,"chunk_count"?: number,"created_at"?: string,"department_id"?: string | null,"error"?: string | null,"id"?: string,"ingested_at"?: string | null,"ingested_storage_path"?: string | null,"injection_flags"?: (string)[],"language": string,"mime_type"?: string | null,"org_id": string,"owner_id"?: string | null,"scope": Database["public"]['Enums']["doc_scope"],"slug": string,"status"?: Database["public"]['Enums']["doc_status"],"storage_path"?: string | null,"superseded_by"?: string | null,"team_id"?: string | null,"title": string,"updated_at"?: string,"version"?: number
                   }
                   Update: {
-                    "allowed_principals"?: (string)[],"checksum"?: string | null,"chunk_count"?: number,"created_at"?: string,"department_id"?: string | null,"error"?: string | null,"id"?: string,"ingested_at"?: string | null,"injection_flags"?: (string)[],"language"?: string,"mime_type"?: string | null,"org_id"?: string,"owner_id"?: string | null,"scope"?: Database["public"]['Enums']["doc_scope"],"slug"?: string,"status"?: Database["public"]['Enums']["doc_status"],"storage_path"?: string | null,"superseded_by"?: string | null,"team_id"?: string | null,"title"?: string,"updated_at"?: string,"version"?: number
+                    "allowed_principals"?: (string)[],"checksum"?: string | null,"chunk_count"?: number,"created_at"?: string,"department_id"?: string | null,"error"?: string | null,"id"?: string,"ingested_at"?: string | null,"ingested_storage_path"?: string | null,"injection_flags"?: (string)[],"language"?: string,"mime_type"?: string | null,"org_id"?: string,"owner_id"?: string | null,"scope"?: Database["public"]['Enums']["doc_scope"],"slug"?: string,"status"?: Database["public"]['Enums']["doc_status"],"storage_path"?: string | null,"superseded_by"?: string | null,"team_id"?: string | null,"title"?: string,"updated_at"?: string,"version"?: number
                   }
                   Relationships: [
                     {
       foreignKeyName: "documents_department_id_fkey"
-      columns: ["department_id"]
+      columns: ["department_id","org_id"]
 isOneToOne: false
       referencedRelation: "departments"
-      referencedColumns: ["id"]
+      referencedColumns: ["id","org_id"]
     },{
       foreignKeyName: "documents_org_id_fkey"
       columns: ["org_id"]
@@ -159,10 +159,10 @@ isOneToOne: false
       referencedColumns: ["id"]
     },{
       foreignKeyName: "documents_team_id_fkey"
-      columns: ["team_id"]
+      columns: ["team_id","org_id"]
 isOneToOne: false
       referencedRelation: "teams"
-      referencedColumns: ["id"]
+      referencedColumns: ["id","org_id"]
     }
                   ]
                 },"feedback": {
@@ -265,10 +265,10 @@ isOneToOne: false
                   Relationships: [
                     {
       foreignKeyName: "profiles_department_id_fkey"
-      columns: ["department_id"]
+      columns: ["department_id","org_id"]
 isOneToOne: false
       referencedRelation: "departments"
-      referencedColumns: ["id"]
+      referencedColumns: ["id","org_id"]
     },{
       foreignKeyName: "profiles_org_id_fkey"
       columns: ["org_id"]
@@ -277,10 +277,10 @@ isOneToOne: false
       referencedColumns: ["id"]
     },{
       foreignKeyName: "profiles_team_id_fkey"
-      columns: ["team_id"]
+      columns: ["team_id","org_id"]
 isOneToOne: false
       referencedRelation: "teams"
-      referencedColumns: ["id"]
+      referencedColumns: ["id","org_id"]
     }
                   ]
                 },"roles": {
@@ -337,10 +337,10 @@ isOneToOne: false
                   Relationships: [
                     {
       foreignKeyName: "teams_department_id_fkey"
-      columns: ["department_id"]
+      columns: ["department_id","org_id"]
 isOneToOne: false
       referencedRelation: "departments"
-      referencedColumns: ["id"]
+      referencedColumns: ["id","org_id"]
     },{
       foreignKeyName: "teams_org_id_fkey"
       columns: ["org_id"]
@@ -371,6 +371,9 @@ isOneToOne: false
               "chunk_id": string,"section_id": string,"section_text": string
             }[]
                            },
+"consume_question_quota":
+{ Args: Record<PropertyKey, never>; Returns: number
+                           },
 "hybrid_search":
 { Args: { "p_candidates"?: number,"p_document_ids"?: (string)[],"p_languages"?: (string)[],"p_match_count"?: number,"p_query_embedding": string,"p_query_en"?: string,"p_query_folded"?: string,"p_query_tr"?: string,"p_rrf_k"?: number }; Returns: {
               "chunk_id": string,"document_id": string,"document_title": string,"fts_rank": number,"heading_path": (string)[],"injection_suspected": boolean,"lang": string,"parent_id": string,"rrf_score": number,"text": string,"trgm_rank": number,"vector_distance": number,"vector_rank": number
@@ -384,11 +387,17 @@ isOneToOne: false
               "message": Json,"msg_id": number,"read_ct": number
             }[]
                            },
+"link_slack_account":
+{ Args: { "p_token": string }; Returns: string
+                           },
 "log_rag_query":
 { Args: { "p_abstained": boolean,"p_channel": string,"p_citations_invalid": number,"p_cited_chunk_ids": (string)[],"p_cost_usd": number,"p_denied_chunk_ids": (string)[],"p_injection_flags": (string)[],"p_latency_ms": number,"p_model": string,"p_prompt_version": string,"p_query_hash": string,"p_query_redacted": string,"p_retrieved_chunk_ids": (string)[] }; Returns: number
                            },
 "replace_document_chunks":
-{ Args: { "p_checksum": string,"p_document_id": string,"p_injection_flags": (string)[],"p_sections": Json }; Returns: number
+{ Args: { "p_checksum": string,"p_document_id": string,"p_injection_flags": (string)[],"p_sections": Json,"p_storage_path": string }; Returns: number
+                           },
+"update_document":
+{ Args: { "p_allow_list": Json,"p_department_id": string,"p_document_id": string,"p_expected_path": string,"p_language": string,"p_mime_type"?: string,"p_scope": Database["public"]['Enums']["doc_scope"],"p_storage_path"?: string,"p_team_id": string,"p_title": string }; Returns: undefined
                            }
           }
           Enums: {

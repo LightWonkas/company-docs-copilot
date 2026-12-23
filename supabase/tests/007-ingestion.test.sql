@@ -6,9 +6,9 @@ select tests.create_access_fixture();
 
 -- A pending document with a file is enqueued by trigger.
 select lives_ok($$
-  insert into public.documents (org_id, slug, title, language, scope, status, storage_path)
-  values (tests.fixture_id('org', 'fixture-org'), 'queued', 'Queued', 'en', 'public', 'pending',
-          tests.fixture_id('org', 'fixture-org')::text || '/q/v1/queued.md')
+  insert into public.documents (id, org_id, slug, title, language, scope, status, storage_path)
+  values ('00000000-0000-4000-8000-000000000001', tests.fixture_id('org', 'fixture-org'), 'queued', 'Queued', 'en', 'public', 'pending',
+          tests.fixture_id('org', 'fixture-org')::text || '/00000000-0000-4000-8000-000000000001/v1/queued.md')
 $$, 'admin-style insert of a pending document');
 select ok(
   exists (select 1 from pgmq.q_ingest where message->>'document_id' = tests.fixture_id('document', 'queued')::text),
@@ -17,7 +17,7 @@ select ok(
 -- Atomic replacement (as the worker would call it).
 select is(
   public.replace_document_chunks(
-    tests.fixture_id('document', 'queued'), 'sha-1',
+    tests.fixture_id('document', 'queued'), tests.doc_path('queued'), 'sha-1',
     '[{"ordinal":0,"heading_path":["Intro"],"text":"Intro section","lang":"en","tokens":3,
        "chunks":[{"ordinal":0,"text":"first","context":"ctx","tokens":1,"text_folded":"first",
                   "embedding":null},
@@ -36,7 +36,7 @@ select ok(
      from public.chunks where document_id = tests.fixture_id('document', 'queued')),
   'chunk ACL and org come from the document, not the worker payload');
 select is(
-  public.replace_document_chunks(tests.fixture_id('document', 'queued'), 'sha-2',
+  public.replace_document_chunks(tests.fixture_id('document', 'queued'), tests.doc_path('queued'), 'sha-2',
     '[{"ordinal":0,"heading_path":[],"text":"v2","lang":"en","tokens":1,
        "chunks":[{"ordinal":0,"text":"only","tokens":1,"text_folded":"only","embedding":null}]}]'::jsonb, '{}'),
   1, 're-ingest replaces the previous chunks');
@@ -46,15 +46,15 @@ select is((select count(*)::int from public.chunks where document_id = tests.fix
 -- Only the worker can touch the queue or chunk replacement.
 select tests.authenticate_as('admin');
 select throws_ok($$ select * from public.ingest_dequeue(1, 1) $$, '42501', null, 'admins cannot read the queue');
-select throws_ok($$ select public.replace_document_chunks(gen_random_uuid(), 'x', '[]', '{}') $$, '42501', null,
+select throws_ok($$ select public.replace_document_chunks(gen_random_uuid(), 'x', 'x', '[]', '{}') $$, '42501', null,
   'admins cannot write chunks directly');
 reset role;
 
 -- Storage downloads follow content ACLs (not admin metadata visibility).
 insert into storage.objects (bucket_id, name)
-select 'documents', tests.fixture_id('org', 'fixture-org')::text || '/' || slug || '.md'
+select 'documents', org_id::text || '/' || id::text || '/v1/' || slug || '.md'
 from public.documents where org_id = tests.fixture_id('org', 'fixture-org') and slug in ('board', 'team_ist');
-update public.documents set storage_path = tests.fixture_id('org', 'fixture-org')::text || '/' || slug || '.md'
+update public.documents set storage_path = org_id::text || '/' || id::text || '/v1/' || slug || '.md'
 where org_id = tests.fixture_id('org', 'fixture-org') and slug in ('board', 'team_ist');
 
 select tests.authenticate_as('admin');

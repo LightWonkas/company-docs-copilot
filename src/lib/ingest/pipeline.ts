@@ -23,7 +23,14 @@ export type IngestDeps = {
   log?: (message: string) => void;
 };
 
-export type IngestResult = { documentId: string; chunks: number; flags: string[]; contextualized: boolean };
+export type IngestResult = {
+  documentId: string;
+  chunks: number;
+  flags: string[];
+  contextualized: boolean;
+  /** The document was replaced or deleted meanwhile: nothing was written. */
+  superseded?: boolean;
+};
 
 export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -42,19 +49,25 @@ export async function ingestDocument(documentId: string, deps: IngestDeps): Prom
     .from("documents")
     .select("id, title, language, storage_path")
     .eq("id", documentId)
-    .single();
-  if (error || !doc) throw new Error(`document ${documentId} not found`);
+    .maybeSingle();
+  if (error) throw new Error(`loading document ${documentId} failed: ${error.message}`);
+  // Deleted while it was queued: nothing to retry.
+  if (!doc) return { documentId, chunks: 0, flags: [], contextualized: false, superseded: true };
   if (!doc.storage_path) throw new Error(`document ${documentId} has no file`);
 
-  await db.from("documents").update({ status: "processing", error: null }).eq("id", documentId);
+  const storagePath = doc.storage_path;
+
+  // Status writes are pinned to the file being ingested: a run on an old
+  // version must not change the state of a newer upload.
+  await db.from("documents").update({ status: "processing", error: null }).eq("id", documentId).eq("storage_path", storagePath);
 
   try {
-    const download = await db.storage.from("documents").download(doc.storage_path);
+    const download = await db.storage.from("documents").download(storagePath);
     if (download.error) throw new Error(`download failed: ${download.error.message}`);
     const bytes = new Uint8Array(await download.data.arrayBuffer());
     const language = doc.language === "tr" ? "tr" : "en";
 
-    const markdown = await extractMarkdown(bytes, kindFromName(doc.storage_path));
+    const markdown = await extractMarkdown(bytes, kindFromName(storagePath));
     const { text: visible, flags: hiddenFlags } = sanitizeHidden(markdown);
 
     const sections = await chunkMarkdown(visible, {
@@ -106,18 +119,26 @@ export async function ingestDocument(documentId: string, deps: IngestDeps): Prom
     }));
 
     const flags = [...new Set([...hiddenFlags, ...chunkFlags.flat()])];
-    const { error: rpcError } = await db.rpc("replace_document_chunks", {
+    const { data: written, error: rpcError } = await db.rpc("replace_document_chunks", {
       p_document_id: documentId,
+      p_storage_path: storagePath,
       p_checksum: sha256(bytes),
       p_sections: payload,
       p_injection_flags: flags,
     });
     if (rpcError) throw new Error(`replace_document_chunks: ${rpcError.message}`);
 
+    // Null: the document moved on to another file, which has its own message.
+    if (written === null) return { documentId, chunks: 0, flags: [], contextualized: false, superseded: true };
+
     return { documentId, chunks: chunks.length, flags, contextualized: Boolean(llm) };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await db.from("documents").update({ status: "failed", error: message.slice(0, 500) }).eq("id", documentId);
+    await db
+      .from("documents")
+      .update({ status: "failed", error: message.slice(0, 500) })
+      .eq("id", documentId)
+      .eq("storage_path", storagePath);
     throw err;
   }
 }

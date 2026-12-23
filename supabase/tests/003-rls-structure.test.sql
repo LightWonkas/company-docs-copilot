@@ -9,9 +9,9 @@ select tests.rls_enabled('audit');
 select is_empty($$
   select n.nspname || '.' || c.relname
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
-  where n.nspname in ('public', 'audit') and c.relkind in ('r', 'p')
+  where n.nspname in ('public', 'audit', 'private') and c.relkind in ('r', 'p')
     and not (c.relrowsecurity and c.relforcerowsecurity)
-$$, 'every table in public/audit has RLS enabled AND forced');
+$$, 'every table in public/audit/private has RLS enabled AND forced');
 
 select is_empty($$
   select schemaname || '.' || tablename || ':' || policyname from pg_policies
@@ -70,7 +70,11 @@ $$, array[
   'private.enqueue_ingest()',
   'public.ingest_dequeue(integer, integer)',
   'public.ingest_ack(bigint)',
-  'public.admin_dashboard()'
+  'public.admin_dashboard()',
+  'private.enqueue_purge()',
+  'public.consume_question_quota()',
+  'private.slack_link_signature(text)',
+  'public.link_slack_account(text)'
 ], 'security definer functions match the reviewed allowlist');
 
 select is_empty($$
@@ -94,12 +98,18 @@ select is_empty($$
   where grantee = 'authenticated' and table_schema = 'audit' and privilege_type <> 'SELECT'
 $$, 'authenticated can only SELECT (RLS-filtered) from audit tables');
 
-select is_empty($$
-  select p.oid::regprocedure::text
+-- Reviewed exception: update_document takes the allow-list an admin writes to
+-- document_acl, as an invoker function under the admin's own RLS. It reads
+-- nothing on anyone's behalf.
+select set_eq($$
+  select p.proname::text
   from pg_proc p join pg_namespace n on n.oid = p.pronamespace
   where n.nspname = 'public'
-    and exists (select 1 from unnest(coalesce(p.proargnames, '{}')) a where a ilike '%principal%' or a ilike '%acl%')
-$$, 'no public RPC accepts principals or ACLs as parameters');
+    and exists (select 1 from unnest(coalesce(p.proargnames, '{}')) a
+                where a ilike '%principal%' or a ilike '%acl%' or a ilike '%allow%')
+$$, array['update_document'], 'no public RPC accepts principals or ACLs as parameters, except the admin write path');
+select ok(not (select prosecdef from pg_proc where oid = 'public.update_document(uuid, text, text, public.doc_scope, uuid, uuid, jsonb, text, text, text)'::regprocedure),
+  'update_document runs as the caller, so admin RLS applies');
 
 select has_index('public', 'chunks', 'chunks_allowed_principals_idx', 'GIN index on chunks.allowed_principals');
 select has_index('public', 'documents', 'documents_allowed_principals_idx', 'GIN index on documents.allowed_principals');
@@ -120,6 +130,11 @@ select is_empty($$
   where n.nspname = 'public' and p.proname in ('ingest_dequeue', 'ingest_ack', 'replace_document_chunks')
     and (has_function_privilege('authenticated', p.oid, 'execute') or has_function_privilege('anon', p.oid, 'execute'))
 $$, 'only the worker (service_role) can dequeue, ack or replace chunks');
+
+select is_empty($$
+  select table_name || ':' || privilege_type from information_schema.role_table_grants
+  where grantee = 'authenticated' and table_schema = 'private'
+$$, 'authenticated has no direct access to private tables');
 
 select * from finish();
 rollback;

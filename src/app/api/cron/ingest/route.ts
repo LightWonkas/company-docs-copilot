@@ -32,6 +32,7 @@ export async function GET(request: NextRequest) {
   // Ids and counts only: no document text in responses or logs.
   return NextResponse.json({
     processed: stats.processed.map((r) => ({ id: r.documentId, chunks: r.chunks, flags: r.flags.length })),
+    purged: stats.purged.map((p) => ({ files: p.files })),
     failed: stats.failed.map((f) => f.documentId),
   });
 }

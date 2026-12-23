@@ -46,6 +46,30 @@ const MUTATIONS: { name: string; sql: string }[] = [
     name: "audit log readable by any signed-in user",
     sql: "create policy mutation_leak on audit.rag_queries for select to authenticated using (true);",
   },
+  {
+    name: "a replaced file's chunks are re-stamped with the new audience",
+    sql: `create or replace function private.documents_restamp_chunks() returns trigger
+          language plpgsql security definer set search_path = ''
+          as $$ begin update public.chunks set allowed_principals = new.allowed_principals where document_id = new.id; return null; end $$;`,
+  },
+  {
+    name: "users can be put into another org's department",
+    sql: `alter table public.profiles drop constraint profiles_department_id_fkey;
+          alter table public.profiles add foreign key (department_id) references public.departments (id) on delete set null;`,
+  },
+  {
+    name: "documents can point at files outside their own folder",
+    sql: "alter table public.documents drop constraint documents_storage_path_own_folder;",
+  },
+  {
+    name: "Slack accounts can be claimed without a signed token",
+    sql: `grant insert on public.slack_identities to authenticated;
+          create policy mutation_leak on public.slack_identities for insert to authenticated with check (user_id = (select auth.uid()));`,
+  },
+  {
+    name: "admins can change the email a profile stands for",
+    sql: "grant update on public.profiles to authenticated;",
+  },
 ];
 
 function sh(cmd: string, input?: string) {

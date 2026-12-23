@@ -25,6 +25,14 @@ const uploadSchema = z.object({
   replaceId: optionalId,
 });
 
+const principalSchema = z
+  .string()
+  .transform((v) => {
+    const [type, id] = v.split(":");
+    return { type, id };
+  })
+  .pipe(z.object({ type: z.enum(["user", "role"]), id: z.uuid() }));
+
 function slugify(title: string) {
   return title
     .toLocaleLowerCase("tr-TR")
@@ -56,94 +64,114 @@ export async function uploadDocument(_prev: UploadState, formData: FormData): Pr
   const parsed = uploadSchema.safeParse(Object.fromEntries(formData));
   if (!parsed.success) return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
   const input = parsed.data;
-  const principals = formData.getAll("principals").map(String);
+  const principals = z.array(principalSchema).safeParse(formData.getAll("principals"));
+  if (!principals.success) return { error: "Invalid person or role." };
+  const allowList = input.scope === "restricted" ? principals.data : [];
   if (input.scope === "department" && !input.departmentId) return { error: "Pick a department." };
   if (input.scope === "team" && !input.teamId) return { error: "Pick a team." };
-  if (input.scope === "restricted" && principals.length === 0) return { error: "Pick at least one person or role." };
+  if (input.scope === "restricted" && allowList.length === 0) return { error: "Pick at least one person or role." };
 
   const bytes = new Uint8Array(await file.arrayBuffer());
   const checksum = createHash("sha256").update(bytes).digest("hex");
   const supabase = await createClient();
 
-  let documentId: string = randomUUID();
-  let version = 1;
-  if (input.replaceId) {
-    const { data: existing } = await supabase
-      .from("documents")
-      .select("id, version, checksum")
-      .eq("id", input.replaceId)
-      .single();
-    if (!existing) return { error: "Document to replace not found." };
-    if (existing.checksum === checksum) return { ok: "Unchanged file (same checksum): nothing to re-ingest." };
-    documentId = existing.id;
-    version = existing.version + 1;
-  }
-
-  const storagePath = `${admin.orgId}/${documentId}/v${version}/${file.name.replace(/[^\w.\-]+/g, "_")}`;
-  const upload = await supabase.storage
-    .from("documents")
-    .upload(storagePath, bytes, { contentType: MIME_TYPES[kind], upsert: false });
-  if (upload.error) return { error: `Upload failed: ${upload.error.message}` };
-
-  const scopeFields = {
+  const fields = {
+    title: input.title,
+    language: input.language,
     scope: input.scope,
     department_id: input.scope === "department" ? input.departmentId : null,
     team_id: input.scope === "team" ? input.teamId : null,
   };
+  const fileName = file.name.replace(/[^A-Za-z0-9_.-]+/g, "_");
+  const store = (path: string) => supabase.storage.from("documents").upload(path, bytes, { contentType: MIME_TYPES[kind], upsert: false });
 
   if (input.replaceId) {
-    // New file + status pending -> trigger enqueues; the worker swaps chunks
-    // atomically, so readers see either the old or the new version.
-    const { error } = await supabase
+    const { data: existing } = await supabase
       .from("documents")
-      .update({ ...scopeFields, title: input.title, language: input.language, version, storage_path: storagePath, mime_type: MIME_TYPES[kind], status: "pending" })
-      .eq("id", documentId);
-    if (error) return { error: error.message };
-  } else {
-    const { error } = await supabase.from("documents").insert({
-      id: documentId,
-      org_id: admin.orgId,
-      slug: `${slugify(input.title)}-${documentId.slice(0, 6)}`,
-      title: input.title,
-      language: input.language,
-      owner_id: admin.id,
-      storage_path: storagePath,
-      mime_type: MIME_TYPES[kind],
-      status: "pending",
-      ...scopeFields,
-    });
-    if (error) {
-      await supabase.storage.from("documents").remove([storagePath]);
-      return { error: error.message };
+      .select("id, version, status, checksum, storage_path, ingested_storage_path")
+      .eq("id", input.replaceId)
+      .single();
+    if (!existing) return { error: "Document to replace not found." };
+    // checksum describes the ingested file; while a newer one is pending it
+    // says nothing about what the document will contain. After a failure the
+    // same file is uploaded again on purpose, to retry.
+    const unchanged =
+      existing.status === "ready" && existing.checksum === checksum && existing.storage_path === existing.ingested_storage_path;
+
+    let storagePath: string | undefined;
+    if (!unchanged) {
+      // Random suffix: a retry after a failed update must not hit "already exists".
+      storagePath = `${admin.orgId}/${existing.id}/v${existing.version + 1}-${randomUUID().slice(0, 8)}/${fileName}`;
+      const upload = await store(storagePath);
+      if (upload.error) return { error: `Upload failed: ${upload.error.message}` };
     }
+    // File, scope and allow-list change in one transaction. The worker then
+    // swaps the chunks atomically; if the audience changed too, the database
+    // drops the old version's chunks right away instead of showing them to it.
+    const { error } = await supabase.rpc("update_document", {
+      p_document_id: existing.id,
+      p_title: fields.title,
+      p_language: fields.language,
+      p_scope: fields.scope,
+      // The generated types don't know that these arguments accept null.
+      p_department_id: fields.department_id as string,
+      p_team_id: fields.team_id as string,
+      p_allow_list: allowList,
+      p_expected_path: existing.storage_path as string,
+      p_storage_path: storagePath,
+      p_mime_type: storagePath && MIME_TYPES[kind],
+    });
+    if (error) return { error: error.message };
+    revalidatePath("/admin/documents");
+    return { ok: unchanged ? "Same file: title and access updated." : "New version uploaded; ingestion queued." };
   }
 
-  if (input.scope === "restricted") {
-    await supabase.from("document_acl").delete().eq("document_id", documentId);
-    const rows = principals.map((p) => {
-      const [type, id] = p.split(":");
-      return { document_id: documentId, principal_id: id, principal_type: type as "user" | "role" };
-    });
-    const { error } = await supabase.from("document_acl").insert(rows);
-    if (error) return { error: `Saved, but the access list failed: ${error.message}` };
+  // Row first, file second: if anything fails, deleting the row makes the
+  // worker remove whatever reached Storage. Ingestion is queued by the last
+  // step, once the file and the allow-list are in place.
+  const documentId = randomUUID();
+  const storagePath = `${admin.orgId}/${documentId}/v1/${fileName}`;
+  const { error: insertError } = await supabase.from("documents").insert({
+    id: documentId,
+    org_id: admin.orgId,
+    slug: `${slugify(input.title)}-${documentId.slice(0, 6)}`,
+    owner_id: admin.id,
+    mime_type: MIME_TYPES[kind],
+    status: "pending",
+    ...fields,
+  });
+  if (insertError) return { error: insertError.message };
+
+  const finish = async () => {
+    if (allowList.length) {
+      const { error } = await supabase
+        .from("document_acl")
+        .insert(allowList.map((p) => ({ document_id: documentId, principal_id: p.id, principal_type: p.type })));
+      if (error) return `Access list failed: ${error.message}`;
+    }
+    const upload = await store(storagePath);
+    if (upload.error) return `Upload failed: ${upload.error.message}`;
+    const { error } = await supabase.from("documents").update({ storage_path: storagePath }).eq("id", documentId);
+    return error?.message;
+  };
+  const failure = await finish();
+  if (failure) {
+    await supabase.from("documents").delete().eq("id", documentId);
+    return { error: failure };
   }
 
   revalidatePath("/admin/documents");
-  return { ok: `${input.replaceId ? "New version uploaded" : "Uploaded"}; ingestion queued.` };
+  return { ok: "Uploaded; ingestion queued." };
 }
 
 export async function deleteDocument(formData: FormData) {
   await requireAdmin();
   const id = z.uuid().parse(formData.get("documentId"));
   const supabase = await createClient();
-  const { data: doc } = await supabase.from("documents").select("storage_path").eq("id", id).single();
-  // Cascades to chunks (and their embeddings) and ACL rows.
-  await supabase.from("documents").delete().eq("id", id);
-  if (doc?.storage_path) {
-    const folder = doc.storage_path.split("/").slice(0, 2).join("/");
-    const { data: files } = await supabase.storage.from("documents").list(folder, { limit: 100 });
-    // Versions live in v<n>/ subfolders; remove the current file at least.
-    await supabase.storage.from("documents").remove([doc.storage_path, ...(files ?? []).map((f) => `${folder}/${f.name}`)]);
-  }
+  // Cascades to chunks (and their embeddings) and ACL rows. A trigger queues
+  // the document's Storage folder for the worker: admins can't delete files
+  // whose content they aren't allowed to read.
+  const { error } = await supabase.from("documents").delete().eq("id", id);
+  if (error) throw new Error("Deleting the document failed");
   revalidatePath("/admin/documents");
 }

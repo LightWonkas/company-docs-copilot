@@ -96,6 +96,11 @@ as $$
   end
 $$;
 
+create or replace function tests.doc_path(p_slug text)
+returns text
+language sql
+as $$ select storage_path from public.documents where id = tests.fixture_id('document', p_slug) $$;
+
 -- Slugs of chunks/documents visible to whoever the session is authenticated as.
 -- Dynamic SQL so each call is planned for the current role.
 create or replace function tests.current_visible(p_table text)

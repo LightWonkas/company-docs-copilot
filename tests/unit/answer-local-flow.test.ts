@@ -16,7 +16,7 @@ vi.mock("@/lib/retrieval/retrieve", () => ({
   retrieve: async (): Promise<Retrieval> => ({
     query: { lang: "en", standalone_query: "How many leave days?", query_tr: "q", query_en: "q" },
     candidates: results, ranked: results, results, reranker: "local-listwise-m", topScore: 0.9, threshold: 0.5,
-    belowThreshold: false, timingsMs: {},
+    belowThreshold: false, quarantined: [], timingsMs: {}, costUsd: 0.002,
   }),
 }));
 
@@ -61,7 +61,7 @@ describe("answerQuestion with a local model", () => {
 
     expect(a.model).toBe("local-answer");
     expect(a.promptVersion).toMatch(/-local$/);
-    expect(a.costUsd).toBe(0);
+    expect(a.costUsd).toBe(0.002); // the answer is free, the helper calls are still counted
     expect(a.abstained).toBe(false);
     expect(a.citationsInvalid).toBe(1);
     expect(a.text).toBe("You get 16 days and 1,250 TL per diem. Invented: 99 days.");
@@ -105,5 +105,43 @@ describe("answerQuestion with a local model", () => {
     streamingServer("<think>let me see</think>[[1:1|Employees get 16 days.]]");
     const a = await answerQuestion(session().session, { question: "q", persist: false });
     expect(a.abstainReason).toBe("model");
+  });
+});
+
+describe("audit trail", () => {
+  const audits = (rpc: ReturnType<typeof session>["rpc"]) => rpc.mock.calls.filter((c) => c[0] === "log_rag_query").map((c) => c[1]);
+
+  it("logs the question when the reader disconnects mid-answer", async () => {
+    streamingServer("You get 16 days. [[1:1|Employees get 16 days.]]");
+    const { session: s, rpc } = session();
+    const a = await answerQuestion(s, { question: "q", persist: false }, (e) => {
+      if (e.type === "delta") throw new Error("client disconnected");
+    });
+    expect(a.text).toBe("You get 16 days.");
+    expect(audits(rpc)).toEqual([expect.objectContaining({ p_cited_chunk_ids: ["c1"], p_abstained: false })]);
+  });
+
+  it("logs what was retrieved when the model call fails", async () => {
+    const down = vi.fn().mockRejectedValue(new Error("model down"));
+    setLlmForTesting({
+      provider: "openai-compatible",
+      client: new LocalLlmClient({ baseUrl: "http://local/v1", timeoutMs: 1000, fetch: down as unknown as typeof globalThis.fetch }),
+      models: { answer: "local-answer", helper: "local-helper" },
+    });
+    const { session: s, rpc } = session();
+    await expect(answerQuestion(s, { question: "q", persist: false })).rejects.toThrow("model down");
+    expect(audits(rpc)).toEqual([expect.objectContaining({ p_retrieved_chunk_ids: ["c1", "c2"], p_abstained: null, p_cost_usd: 0.002 })]);
+  });
+
+  it("gives no final answer if the audit row can't be written", async () => {
+    streamingServer("You get 16 days. [[1:1|Employees get 16 days.]]");
+    const { session: s, rpc } = session();
+    rpc.mockResolvedValue({ data: null, error: { message: "db down" } });
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const events: AnswerEvent[] = [];
+    await expect(answerQuestion(s, { question: "q", persist: false }, (e) => events.push(e))).rejects.toThrow("audit log failed");
+    expect(events.some((e) => e.type === "final")).toBe(false);
+    expect(log).toHaveBeenCalledWith("audit log failed", expect.objectContaining({ userId: "u1", retrieved: ["c1", "c2"] }));
+    log.mockRestore();
   });
 });

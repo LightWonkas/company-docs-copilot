@@ -1,8 +1,9 @@
 import { getEmbedder, toVectorLiteral, type Embedder } from "@/lib/embeddings/embedder";
+import { costUsd } from "@/lib/llm/pricing";
 import { getHelperLlm } from "@/lib/llm/provider";
 import { foldTurkish } from "@/lib/text/fold";
-import { RETRIEVAL, abstainThreshold, selectReranker } from "./config";
-import type { Reranker } from "./rerank";
+import { RETRIEVAL, abstainThreshold, fallbackThreshold, selectReranker } from "./config";
+import { FusionOnlyReranker, type Reranker, type Reranking } from "./rerank";
 import { rewriteQuery, type RewrittenQuery, type Turn } from "./rewrite";
 import type { UserSession } from "./session";
 
@@ -29,14 +30,19 @@ export type Retrieval = {
   candidates: RetrievedChunk[];
   /** All candidates in reranked order (evals compute recall@20 / nDCG from this). */
   ranked: RetrievedChunk[];
-  /** Reranked top-K for the answer model. */
+  /** Reranked top-K for the answer model, without quarantined chunks. */
   results: RetrievedChunk[];
+  /** Quarantined chunks (injection suspected at ingest) that would have made the top-K. */
+  quarantined: RetrievedChunk[];
+  /** The reranker that produced the scores: "none" if the configured one failed. */
   reranker: string;
   topScore: number;
   threshold: number;
   /** True when no permitted chunk clears the calibrated threshold. */
   belowThreshold: boolean;
   timingsMs: Record<string, number>;
+  /** Helper-model calls (rewrite + listwise rerank). Voyage/Cohere fees are not included. */
+  costUsd: number;
 };
 
 export type RetrieveOptions = {
@@ -71,7 +77,7 @@ export async function retrieve(session: UserSession, query: string, opts: Retrie
   const embedder = opts.embedder ?? getEmbedder();
   const reranker = opts.reranker ?? selectReranker(llm);
 
-  const { rewritten } = await time("rewrite", () =>
+  const { rewritten, usage: rewriteUsage } = await time("rewrite", () =>
     rewriteQuery(query, opts.history ?? [], opts.llmRewrite === false ? null : llm),
   );
   const [embedding] = await time("embed", () => embedder.embedQueries([rewritten.standalone_query]));
@@ -108,35 +114,43 @@ export async function retrieve(session: UserSession, query: string, opts: Retrie
     rerankScore: null,
   }));
 
-  let scores;
+  const toRerank = candidates.map((c) => ({ id: c.chunkId, title: c.documentTitle, text: c.text, vectorSimilarity: c.vectorSimilarity }));
+  let reranking: Reranking;
+  let rerankerId = reranker.id;
+  let threshold = abstainThreshold(reranker.id);
   try {
-    scores = await time("rerank", () =>
-      reranker.rerank(
-        rewritten.standalone_query,
-        candidates.map((c) => ({ id: c.chunkId, title: c.documentTitle, text: c.text, vectorSimilarity: c.vectorSimilarity })),
-      ),
-    );
+    reranking = await time("rerank", () => reranker.rerank(rewritten.standalone_query, toRerank));
   } catch {
-    // Reranker outage: degrade to fused order rather than fail the request.
-    scores = candidates.map((c) => ({ id: c.chunkId, score: c.vectorSimilarity ?? 0 }));
+    // Reranker outage: degrade to cosine scores rather than fail the request.
+    // They need their own threshold; the reranker's would let unrelated chunks
+    // through and switch abstention off.
+    const fallback = new FusionOnlyReranker();
+    reranking = await fallback.rerank(rewritten.standalone_query, toRerank);
+    rerankerId = fallback.id;
+    threshold = fallbackThreshold();
   }
-  const scoreById = new Map(scores.map((s) => [s.id, s.score]));
+  const scoreById = new Map(reranking.scores.map((s) => [s.id, s.score]));
   for (const c of candidates) c.rerankScore = scoreById.get(c.chunkId) ?? 0;
 
   const ranked = [...candidates].sort((a, b) => (b.rerankScore ?? 0) - (a.rerankScore ?? 0) || b.rrfScore - a.rrfScore);
-  const results = ranked.slice(0, opts.topK ?? RETRIEVAL.finalTopK);
+  const topK = opts.topK ?? RETRIEVAL.finalTopK;
+  // Quarantined chunks never reach the model, so they must not take a slot or
+  // carry the top score past the abstention threshold either.
+  const results = ranked.filter((c) => !c.injectionSuspected).slice(0, topK);
+  const quarantined = ranked.slice(0, topK).filter((c) => c.injectionSuspected);
   const topScore = results[0]?.rerankScore ?? 0;
-  const threshold = abstainThreshold(reranker.id);
 
   return {
     query: rewritten,
     candidates,
     ranked,
     results,
-    reranker: reranker.id,
+    quarantined,
+    reranker: rerankerId,
     topScore,
     threshold,
     belowThreshold: results.length === 0 || topScore < threshold,
     timingsMs: timings,
+    costUsd: llm ? costUsd(llm.model, rewriteUsage) + costUsd(llm.model, reranking.usage) : 0,
   };
 }

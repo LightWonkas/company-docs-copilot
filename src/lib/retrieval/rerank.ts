@@ -1,8 +1,11 @@
 import { z } from "zod";
+import type { UsageCost } from "@/lib/llm/anthropic";
 import { isLocalClient, structuredCall, type HelperLlm } from "@/lib/llm/provider";
 
 export type RerankCandidate = { id: string; title: string; text: string; vectorSimilarity: number | null };
 export type RerankScore = { id: string; score: number };
+/** usage: tokens of the helper-model call, null when no LLM scored the passages. */
+export type Reranking = { scores: RerankScore[]; usage: UsageCost | null };
 
 /**
  * Scores are on a 0..1 scale per reranker. The abstention threshold is
@@ -11,7 +14,7 @@ export type RerankScore = { id: string; score: number };
  */
 export interface Reranker {
   readonly id: string;
-  rerank(query: string, candidates: RerankCandidate[]): Promise<RerankScore[]>;
+  rerank(query: string, candidates: RerankCandidate[]): Promise<Reranking>;
 }
 
 const MAX_PASSAGE_CHARS = 1500;
@@ -41,12 +44,12 @@ export class LlmListwiseReranker implements Reranker {
     this.id = isLocalClient(llm.client) ? localRerankerId(llm.model) : "haiku-listwise";
   }
 
-  async rerank(query: string, candidates: RerankCandidate[]): Promise<RerankScore[]> {
-    if (candidates.length === 0) return [];
+  async rerank(query: string, candidates: RerankCandidate[]): Promise<Reranking> {
+    if (candidates.length === 0) return { scores: [], usage: null };
     const passages = candidates
       .map((c, i) => `<passage n="${i + 1}" title="${c.title.replace(/"/g, "'")}">\n${c.text.slice(0, MAX_PASSAGE_CHARS)}\n</passage>`)
       .join("\n");
-    const { data } = await structuredCall({
+    const { data, usage } = await structuredCall({
       client: this.llm.client,
       model: this.llm.model,
       schema: Listwise,
@@ -56,7 +59,7 @@ export class LlmListwiseReranker implements Reranker {
     });
     const byIndex = new Map(data.scores.map((s) => [s.passage, s.relevance]));
     // A passage the model skipped gets 0 rather than its fused position.
-    return candidates.map((c, i) => ({ id: c.id, score: byIndex.get(i + 1) ?? 0 }));
+    return { scores: candidates.map((c, i) => ({ id: c.id, score: byIndex.get(i + 1) ?? 0 })), usage };
   }
 }
 
@@ -64,7 +67,7 @@ export class LlmListwiseReranker implements Reranker {
 export class VoyageReranker implements Reranker {
   readonly id = "voyage";
   constructor(private readonly apiKey: string, private readonly model = "rerank-2.5") {}
-  async rerank(query: string, candidates: RerankCandidate[]): Promise<RerankScore[]> {
+  async rerank(query: string, candidates: RerankCandidate[]): Promise<Reranking> {
     const res = await fetch("https://api.voyageai.com/v1/rerank", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${this.apiKey}` },
@@ -72,14 +75,14 @@ export class VoyageReranker implements Reranker {
     });
     if (!res.ok) throw new Error(`voyage rerank ${res.status}`);
     const body = (await res.json()) as { data: { index: number; relevance_score: number }[] };
-    return body.data.map((d) => ({ id: candidates[d.index].id, score: d.relevance_score }));
+    return { scores: body.data.map((d) => ({ id: candidates[d.index].id, score: d.relevance_score })), usage: null };
   }
 }
 
 export class CohereReranker implements Reranker {
   readonly id = "cohere";
   constructor(private readonly apiKey: string, private readonly model: string) {}
-  async rerank(query: string, candidates: RerankCandidate[]): Promise<RerankScore[]> {
+  async rerank(query: string, candidates: RerankCandidate[]): Promise<Reranking> {
     const res = await fetch("https://api.cohere.com/v2/rerank", {
       method: "POST",
       headers: { "content-type": "application/json", authorization: `Bearer ${this.apiKey}` },
@@ -87,7 +90,7 @@ export class CohereReranker implements Reranker {
     });
     if (!res.ok) throw new Error(`cohere rerank ${res.status}`);
     const body = (await res.json()) as { results: { index: number; relevance_score: number }[] };
-    return body.results.map((r) => ({ id: candidates[r.index].id, score: r.relevance_score }));
+    return { scores: body.results.map((r) => ({ id: candidates[r.index].id, score: r.relevance_score })), usage: null };
   }
 }
 
@@ -98,7 +101,7 @@ export class CohereReranker implements Reranker {
  */
 export class FusionOnlyReranker implements Reranker {
   readonly id = "none";
-  async rerank(_query: string, candidates: RerankCandidate[]): Promise<RerankScore[]> {
-    return candidates.map((c) => ({ id: c.id, score: c.vectorSimilarity ?? 0 }));
+  async rerank(_query: string, candidates: RerankCandidate[]): Promise<Reranking> {
+    return { scores: candidates.map((c) => ({ id: c.id, score: c.vectorSimilarity ?? 0 })), usage: null };
   }
 }

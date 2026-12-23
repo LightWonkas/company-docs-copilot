@@ -1,9 +1,10 @@
 import type Anthropic from "@anthropic-ai/sdk";
+import { logRagQuery } from "@/lib/audit";
 import { usageOf, type UsageCost } from "@/lib/llm/anthropic";
 import { stripReasoning, type LocalLlmClient } from "@/lib/llm/local";
 import { costUsd } from "@/lib/llm/pricing";
 import { getLlm, isLocalClient } from "@/lib/llm/provider";
-import { retrieve, type RetrievedChunk } from "@/lib/retrieval/retrieve";
+import { retrieve } from "@/lib/retrieval/retrieve";
 import type { Turn } from "@/lib/retrieval/rewrite";
 import type { UserSession } from "@/lib/retrieval/session";
 import { foldTurkish } from "@/lib/text/fold";
@@ -11,7 +12,6 @@ import { abstentionText } from "./abstain";
 import { ABSTAIN_TAG, isModelAbstention, validateAnswer, type AnswerBlock, type ResponseTextBlock } from "./citations";
 import { LOCAL_PROMPT_VERSION, buildLocalAnswerRequest, normalizeAbstention, parseCitationMarkers, streamingDisplay } from "./local";
 import { PROMPT_VERSION, buildAnswerRequest, toSearchResults, type SentSearchResult } from "./prompt";
-import { queryHash, redactQuery } from "./redact";
 
 export type Source = { chunkId: string; documentId: string; title: string };
 
@@ -27,6 +27,7 @@ export type FinalAnswer = {
   model: string;
   promptVersion: string;
   latencyMs: number;
+  /** Answer call plus the helper calls of retrieval. */
   costUsd: number;
   retrieval: {
     topScore: number;
@@ -143,8 +144,19 @@ async function generateLocal(client: LocalLlmClient, args: GenerateArgs): Promis
 export async function answerQuestion(
   session: UserSession,
   input: AnswerInput,
-  emit: (event: AnswerEvent) => void = () => {},
+  onEvent: (event: AnswerEvent) => void = () => {},
 ): Promise<FinalAnswer> {
+  // The reader may be gone (closed tab, dropped connection). The run still
+  // finishes, so what was already shown gets saved and audited.
+  let listening = true;
+  const emit = (event: AnswerEvent) => {
+    if (!listening) return;
+    try {
+      onEvent(event);
+    } catch {
+      listening = false;
+    }
+  };
   const started = performance.now();
   const persist = input.persist ?? true;
   const db = session.client;
@@ -164,11 +176,12 @@ export async function answerQuestion(
   emit({ type: "status", stage: "retrieving" });
   const retrieval = await retrieve(session, input.question, { history });
   const lang = retrieval.query.lang;
-  // Quarantined chunks (injection suspected at ingest) never reach the model.
-  const context: RetrievedChunk[] = retrieval.results.filter((c) => !c.injectionSuspected);
+  // Already without quarantined chunks: those never reach the model.
+  const context = retrieval.results;
   const permitted = new Set(retrieval.candidates.map((c) => c.chunkId));
   const sent = toSearchResults(context);
 
+  const retrievedChunkIds = retrieval.candidates.map((c) => c.chunkId);
   let blocks: AnswerBlock[] = [];
   let abstainReason: FinalAnswer["abstainReason"] = null;
   let invalid = 0;
@@ -178,6 +191,13 @@ export async function answerQuestion(
   const local = llm !== null && isLocalClient(llm.client);
   const model = llm ? llm.models.answer : "offline-extractive";
   const promptVersion = local ? LOCAL_PROMPT_VERSION : PROMPT_VERSION;
+  const auditBase = {
+    query: input.question,
+    retrieved: retrievedChunkIds,
+    model,
+    promptVersion,
+    injectionFlags: retrieval.quarantined.map(() => "quarantined_chunk"),
+  };
 
   if (retrieval.belowThreshold || context.length === 0) {
     abstainReason = "below_threshold";
@@ -186,7 +206,14 @@ export async function answerQuestion(
   } else {
     emit({ type: "status", stage: "generating" });
     const args: GenerateArgs = { model, question: retrieval.query.standalone_query, sent, history, emit };
-    const generation = isLocalClient(llm.client) ? await generateLocal(llm.client, args) : await generateAnthropic(llm.client, args);
+    let generation: Generation;
+    try {
+      generation = isLocalClient(llm.client) ? await generateLocal(llm.client, args) : await generateAnthropic(llm.client, args);
+    } catch (err) {
+      // Part of the answer may already have been streamed: record the access.
+      await logRagQuery(session, { ...auditBase, abstained: null, latencyMs: Math.round(performance.now() - started), costUsd: retrieval.costUsd });
+      throw err;
+    }
     usage = generation.usage;
     if (generation.textBlocks === null) {
       abstainReason = "refusal";
@@ -208,8 +235,18 @@ export async function answerQuestion(
   for (const b of blocks) for (const c of b.citations) sources.set(c.chunkId, { chunkId: c.chunkId, documentId: c.documentId, title: c.title });
   const text = blocks.map((b) => b.text).join("");
   const latencyMs = Math.round(performance.now() - started);
-  const cost = costUsd(model, usage);
-  const retrievedChunkIds = retrieval.candidates.map((c) => c.chunkId);
+  const cost = costUsd(model, usage) + retrieval.costUsd;
+
+  // Before the answer is saved or sent as final: without an audit row it is neither.
+  await logRagQuery(session, {
+    ...auditBase,
+    cited: [...sources.keys()],
+    denied,
+    abstained: abstainReason !== null,
+    citationsInvalid: invalid,
+    latencyMs,
+    costUsd: cost,
+  });
 
   let messageId: string | null = null;
   if (persist) {
@@ -249,23 +286,6 @@ export async function answerQuestion(
     }
   }
 
-  // Audit: ids, scores and flags only; the query is redacted and hashed.
-  await db.rpc("log_rag_query", {
-    p_channel: session.channel,
-    p_query_redacted: redactQuery(input.question),
-    p_query_hash: queryHash(input.question),
-    p_retrieved_chunk_ids: retrievedChunkIds,
-    p_cited_chunk_ids: [...sources.keys()],
-    p_denied_chunk_ids: denied,
-    p_model: model,
-    p_prompt_version: promptVersion,
-    p_injection_flags: retrieval.results.filter((c) => c.injectionSuspected).map(() => "quarantined_chunk"),
-    p_abstained: abstainReason !== null,
-    p_citations_invalid: invalid,
-    p_latency_ms: latencyMs,
-    p_cost_usd: cost,
-  });
-
   const answer: FinalAnswer = {
     conversationId,
     messageId,
@@ -286,7 +306,7 @@ export async function answerQuestion(
       retrievedChunkIds,
       rankedChunkIds: retrieval.ranked.map((c) => c.chunkId),
       contextChunkIds: context.map((c) => c.chunkId),
-      quarantined: retrieval.results.length - context.length,
+      quarantined: retrieval.quarantined.length,
     },
   };
   emit({ type: "final", answer });

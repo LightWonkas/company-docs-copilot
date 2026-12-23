@@ -17,6 +17,7 @@ test("ask + citation click opens the exact cited chunk", async ({ page }) => {
   await source.click();
   const chunkId = href!.split("chunk=")[1];
   await expect(page.locator(`section[id="${chunkId}"]`)).toHaveClass(/border-blue-500/);
+  await expect(page.locator(`section[id="${chunkId}"]`)).toBeInViewport();
 });
 
 test("permission denial: an employee gets no board content, in chat or by URL", async ({ page }) => {
@@ -63,5 +64,56 @@ test("admin upload: a new document is stored and queued for ingestion", async ({
   await page.getByRole("button", { name: "Upload" }).click();
   await expect(page.getByText("ingestion queued")).toBeVisible();
   await page.reload();
-  await expect(page.getByRole("row", { name: new RegExp(title) })).toBeVisible();
+  const row = page.getByRole("row", { name: new RegExp(title) });
+  await expect(row).toBeVisible();
+  await row.getByRole("button", { name: "Delete" }).click();
+  await expect(row).toHaveCount(0);
+});
+
+test("a crafted citation link can't run code in the reader's session", async ({ page }) => {
+  const id = await documentId("code-of-conduct");
+  await loginAs(page, "Ayşe Yılmaz");
+  for (const payload of ["</script><script>window.pwned=1</script>", '");window.pwned=1;("', "<img src=x onerror=window.pwned=1>"]) {
+    await page.goto(`/documents/${id}?chunk=${encodeURIComponent(payload)}`);
+    await expect(page.locator("main section").first()).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    expect(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned)).toBeUndefined();
+  }
+});
+
+test("security headers are set, and only the consent page may submit elsewhere", async ({ request }) => {
+  const headers = (await request.get("/login")).headers();
+  expect(headers["content-security-policy"]).toMatch(/connect-src 'self'.*frame-ancestors 'none'.*form-action 'self'/);
+  expect(headers["x-content-type-options"]).toBe("nosniff");
+  expect(headers["x-frame-options"]).toBe("DENY");
+  const consent = (await request.get("/oauth/consent", { maxRedirects: 0 })).headers();
+  expect(consent["content-security-policy"]).toContain("frame-ancestors 'none'");
+  expect(consent["content-security-policy"]).not.toContain("form-action");
+});
+
+test("sign-in returns to the page that was asked for, never to another site", async ({ page }) => {
+  const id = await documentId("code-of-conduct");
+  await page.goto(`/documents/${id}`);
+  await page.waitForURL(/\/login\?next=/);
+  await page.getByRole("button", { name: /Ayşe Yılmaz/ }).click();
+  await page.waitForURL(`**/documents/${id}`);
+
+  await page.context().clearCookies();
+  await page.goto("/login?next=//evil.example/x");
+  await page.getByRole("button", { name: /Ayşe Yılmaz/ }).click();
+  await page.waitForURL((url) => url.pathname === "/" && url.hostname === "localhost");
+});
+
+test("chat explains an expired session and an overlong question instead of hanging", async ({ page, request }) => {
+  expect((await request.post("/api/chat", { data: { question: "x" }, maxRedirects: 0 })).status()).toBe(401);
+
+  await loginAs(page, "Ayşe Yılmaz");
+  await page.getByLabel("Question").fill("a".repeat(2001));
+  await expect(page.getByRole("button", { name: "Ask" })).toBeDisabled();
+  await expect(page.getByText("2001 / 2000 characters")).toBeVisible();
+
+  await page.getByLabel("Question").fill("Yıllık izin hakkım kaç gün?");
+  await page.context().clearCookies();
+  await page.getByRole("button", { name: "Ask" }).click();
+  await expect(page.getByText(/session has expired/)).toBeVisible();
 });

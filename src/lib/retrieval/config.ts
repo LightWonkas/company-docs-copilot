@@ -39,6 +39,15 @@ export function abstainThreshold(rerankerId: string): number {
   return ABSTAIN_THRESHOLDS[rerankerId] ?? UNCALIBRATED_THRESHOLD;
 }
 
+/**
+ * Threshold when the reranker failed and candidates carry cosine scores
+ * instead. ABSTAIN_THRESHOLD is ignored here: it was set for the configured
+ * reranker's scale, and on cosine scores it would let nearly anything through.
+ */
+export function fallbackThreshold(): number {
+  return ABSTAIN_THRESHOLDS.none;
+}
+
 export function selectReranker(llm: HelperLlm | null): Reranker {
   // "haiku-listwise" predates local models and means the same as "llm-listwise".
   const choice = process.env.RERANKER || (llm ? "llm-listwise" : "none");

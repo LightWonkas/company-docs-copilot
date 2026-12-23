@@ -6,6 +6,7 @@ import { submitFeedback } from "@/app/(app)/actions";
 import { Button } from "@/components/ui/button";
 import type { AnswerBlock } from "@/lib/answer/citations";
 import { SafeMarkdown } from "./safe-markdown";
+import { MAX_QUESTION_CHARS, NETWORK_ERROR, readAnswerStream, type StreamEvent } from "./stream";
 
 export type ChatMessage = {
   id: string | null;
@@ -18,24 +19,6 @@ export type ChatMessage = {
   latencyMs?: number | null;
   pending?: boolean;
 };
-
-type StreamEvent =
-  | { type: "status"; stage: string }
-  | { type: "delta"; text: string }
-  | { type: "error"; message: string }
-  | {
-      type: "final";
-      answer: {
-        conversationId: string | null;
-        messageId: string | null;
-        text: string;
-        blocks: AnswerBlock[];
-        abstained: boolean;
-        model: string;
-        costUsd: number;
-        latencyMs: number;
-      };
-    };
 
 /** Numbers each distinct cited chunk once, in order of first citation. */
 function sourceIndex(blocks: AnswerBlock[]) {
@@ -157,7 +140,7 @@ export function Chat(props: { conversationId: string | null; initial: ChatMessag
   async function ask(e: React.FormEvent) {
     e.preventDefault();
     const q = question.trim();
-    if (!q || busy) return;
+    if (!q || busy || q.length > MAX_QUESTION_CHARS) return;
     setBusy(true);
     setQuestion("");
     setMessages((m) => [
@@ -168,46 +151,41 @@ export function Chat(props: { conversationId: string | null; initial: ChatMessag
     const update = (patch: Partial<ChatMessage>) =>
       setMessages((m) => [...m.slice(0, -1), { ...m[m.length - 1], ...patch }]);
 
+    const showError = (message: string) =>
+      update({ content: message, blocks: [{ text: message, status: "plain", citations: [] }], pending: false });
+    let streamed = "";
+    const onEvent = (event: StreamEvent) => {
+      if (event.type === "delta") {
+        streamed += event.text;
+        update({ content: streamed });
+      } else if (event.type === "final") {
+        const a = event.answer;
+        update({ id: a.messageId, content: a.text, blocks: a.blocks, abstained: a.abstained, model: a.model, costUsd: a.costUsd, latencyMs: a.latencyMs, pending: false });
+        if (!conversationRef.current && a.conversationId) {
+          conversationRef.current = a.conversationId;
+          router.replace(`/?c=${a.conversationId}`);
+        }
+      } else if (event.type === "error") {
+        showError(event.message);
+      }
+    };
+
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ question: q, conversationId: conversationRef.current }),
       });
-      if (!res.body) throw new Error("no body");
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = "";
-      let streamed = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += value;
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line) continue;
-          const event = JSON.parse(line) as StreamEvent;
-          if (event.type === "delta") {
-            streamed += event.text;
-            update({ content: streamed });
-          } else if (event.type === "final") {
-            const a = event.answer;
-            update({ id: a.messageId, content: a.text, blocks: a.blocks, abstained: a.abstained, model: a.model, costUsd: a.costUsd, latencyMs: a.latencyMs, pending: false });
-            if (!conversationRef.current && a.conversationId) {
-              conversationRef.current = a.conversationId;
-              router.replace(`/?c=${a.conversationId}`);
-            }
-          } else if (event.type === "error") {
-            update({ content: event.message, blocks: [{ text: event.message, status: "plain", citations: [] }], pending: false });
-          }
-        }
-      }
+      await readAnswerStream(res, onEvent);
     } catch {
-      update({ content: "Network error.", blocks: [{ text: "Network error.", status: "plain", citations: [] }], pending: false });
+      showError(NETWORK_ERROR);
     } finally {
       setBusy(false);
     }
   }
+
+  const length = question.trim().length;
+  const tooLong = length > MAX_QUESTION_CHARS;
 
   return (
     <div className="flex flex-1 flex-col gap-4">
@@ -228,7 +206,7 @@ export function Chat(props: { conversationId: string | null; initial: ChatMessag
           ),
         )}
       </div>
-      <form onSubmit={ask} className="sticky bottom-0 flex gap-2 bg-background py-3">
+      <form onSubmit={ask} className="sticky bottom-0 flex flex-wrap gap-2 bg-background py-3">
         <textarea
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
@@ -240,9 +218,14 @@ export function Chat(props: { conversationId: string | null; initial: ChatMessag
           className="flex-1 resize-none rounded-lg border bg-background p-2 text-sm"
           aria-label="Question"
         />
-        <Button type="submit" disabled={busy}>
+        <Button type="submit" disabled={busy || tooLong}>
           {busy ? "…" : "Ask"}
         </Button>
+        {tooLong && (
+          <p role="alert" className="w-full text-xs text-destructive">
+            {length} / {MAX_QUESTION_CHARS} characters: please shorten the question.
+          </p>
+        )}
       </form>
     </div>
   );

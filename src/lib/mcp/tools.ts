@@ -1,7 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { answerQuestion } from "@/lib/answer/answer";
-import { queryHash, redactQuery } from "@/lib/answer/redact";
+import { logRagQuery } from "@/lib/audit";
+import { consumeQuestionQuota, quotaMessage } from "@/lib/quota";
 import { retrieve } from "@/lib/retrieval/retrieve";
 import { userSessionFromAccessToken, type UserSession } from "@/lib/retrieval/session";
 
@@ -30,30 +31,17 @@ async function sessionFrom(ctx: Ctx): Promise<UserSession | null> {
   }
 }
 
-async function audit(session: UserSession, query: string, retrieved: string[], cited: string[]) {
-  await session.client.rpc("log_rag_query", {
-    p_channel: "mcp",
-    p_query_redacted: redactQuery(query),
-    p_query_hash: queryHash(query),
-    p_retrieved_chunk_ids: retrieved,
-    p_cited_chunk_ids: cited,
-    p_denied_chunk_ids: [],
-    p_model: "none",
-    p_prompt_version: "mcp-v1",
-    p_injection_flags: [],
-    p_abstained: retrieved.length === 0,
-    p_citations_invalid: 0,
-    p_latency_ms: 0,
-    p_cost_usd: 0,
-  });
-}
+const audit = (session: UserSession, query: string, retrieved: string[], cited: string[], costUsd = 0) =>
+  logRagQuery(session, { query, retrieved, cited, model: "none", promptVersion: "mcp-v1", abstained: retrieved.length === 0, costUsd });
 
 export async function searchDocs(ctx: Ctx, args: { query: string; limit: number }): Promise<ToolResult> {
   const session = await sessionFrom(ctx);
   if (!session) return text("Unauthorized.", true);
+  const wait = await consumeQuestionQuota(session);
+  if (wait > 0) return text(quotaMessage(wait), true);
   const r = await retrieve(session, args.query, { topK: args.limit });
-  const hits = r.results.filter((c) => !c.injectionSuspected).slice(0, args.limit);
-  await audit(session, args.query, r.candidates.map((c) => c.chunkId), hits.map((c) => c.chunkId));
+  const hits = r.results;
+  await audit(session, args.query, r.candidates.map((c) => c.chunkId), hits.map((c) => c.chunkId), r.costUsd);
   if (hits.length === 0) return text("No documents you can access match this query.");
   const lines = hits.map(
     (c, i) =>
@@ -83,6 +71,8 @@ export async function getDocument(ctx: Ctx, args: { id: string }): Promise<ToolR
 export async function ask(ctx: Ctx, args: { question: string }): Promise<ToolResult> {
   const session = await sessionFrom(ctx);
   if (!session) return text("Unauthorized.", true);
+  const wait = await consumeQuestionQuota(session);
+  if (wait > 0) return text(quotaMessage(wait), true);
   const answer = await answerQuestion(session, { question: args.question, persist: false });
   const sources = answer.sources.map((s, i) => `[${i + 1}] ${s.title} (document_id=${s.documentId}, chunk_id=${s.chunkId})`);
   return text(sources.length ? `${answer.text}\n\nSources:\n${sources.join("\n")}` : answer.text);

@@ -15,3 +15,7 @@ minimumReleaseAgeExclude:
   - '@supabase/storage-js@2.119.2'
   - '@supabase/supabase-js@2.119.2'
   - '@anthropic-ai/sdk@1.11.0'
+overrides:
+  # GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f (command injection on Windows),
+  # via @vercel/slack-bolt > … > execa@5. Drop once upstream requires >= 7.1.1.
+  cross-spawn: ^7.1.1
